@@ -101,6 +101,7 @@
     }
     const double h0 = st_now_s();
     poll_refill();
+    poll_ws_bg();
     const double h1 = st_now_s();
     const int ncls = static_cast<int>(cls_bytes.size());
     std::vector<int> free_c(ncls, 0);
@@ -123,7 +124,7 @@
     const int g2b = (cfg.uma_zerocopy || (tier_fill_only && !any_free)) ? 0 : std::clamp(sc->g2_budget(), 0, gpu::kMaxG2);
     // fixed placement: the per-path checks, reproducible mode, and a prefill pass that holds the placement (hold())
     const bool fixed = held > 0 || cfg.reproducible || cfg.force == PathForce::Fallback || cfg.force == PathForce::Cpu;
-    if ((g2b > 0 || (sc->single() && (!tier_fill_only || any_free))) && !fixed && !refill_in_flight) {  // single mode: also the margin when the budget is 0
+    if ((g2b > 0 || (sc->single() && (!tier_fill_only || any_free))) && !fixed && !refill_in_flight && !ws_bg_in_flight) {  // single mode: also the margin when the budget is 0
       std::vector<double> rent(ncls, 1e300);
       for (int c = 0; c < ncls; ++c)
         if (free_c[static_cast<size_t>(c)] > 0) rent[static_cast<size_t>(c)] = 0.0;
@@ -252,7 +253,7 @@
     //   6) Reproducible/Exact Mode Guard: !cfg.reproducible && !fixed
     //   7) NUMA / Sub-Socket Bandwidth Cap: util_cpu < cfg.shadow_util_cap && util_link < cfg.shadow_util_cap
     if (cfg.shadow_tail && !cfg.tier && !all_vram_static_fast() &&
-        !refill_in_flight && g2c.empty() && !cfg.reproducible && !fixed && sc && NL > 0) {
+        !refill_in_flight && !ws_bg_in_flight && g2c.empty() && !cfg.reproducible && !fixed && sc && NL > 0) {
       const Scheduler::DiagGlobal g = sc->diag_global();
       const Scheduler::DiagLayer d0 = sc->diag_layer(0);
       const double margin_us = d0.ov_us - d0.chunk_us;
@@ -282,9 +283,11 @@
     if (static_cast<int>(patches.size()) <= gpu::kMaxPatch) {
       std::memcpy(static_cast<void*>(ctl->patch), patches.data(), patches.size() * sizeof(TablePatch));
       ctl->n_patch = static_cast<int32_t>(patches.size());
+      abort_table_sync = (ctl->n_patch > 0);
     } else {  // too many changes for the patch list: upload the whole table (no main window runs between windows;
       upload_full_table();  // pre_launch: a legacy-stream copy beside the drafter passes, which never read the table)
       ctl->n_patch = 0;
+      abort_table_sync = false;
     }
     ctl->n_g2 = static_cast<int32_t>(g2c.size());
     for (size_t i = 0; i < g2c.size(); ++i) {
@@ -340,7 +343,7 @@
     if (!victims_untouched) {
       if (have_prev && prev_dev != device) (void)cudaSetDevice(device);
       bool sync_ok = true;
-      for (cudaStream_t s : {main_st, side, pull_st, pred_st, def_st}) {
+      for (cudaStream_t s : {main_st, side, pull_st, pred_st, def_st, ws_bg_stream}) {
         if (s && cudaStreamSynchronize(s) != cudaSuccess) sync_ok = false;
       }
       if (!sync_ok) return;
@@ -349,9 +352,10 @@
     if (mk) {
       try {
         mk->abort_window(victims_untouched);
-        if (!victims_untouched && D.vram_ptr) {
+        if ((!victims_untouched || abort_table_sync) && D.vram_ptr) {
           (void)mk->take_pending_patches();
           upload_full_table();
+          abort_table_sync = false;
         }
       } catch (...) {}
     }
@@ -804,6 +808,7 @@
 
   // the rest: market values, scheduler tables and counters from the window's report (rep stays until the next window)
   void after_sync_rest(uint32_t epoch, double window_us) {
+    abort_table_sync = false;
     const double h0 = st_now_s();
     std::vector<LayerObs> obs(NL);
     auto d = [](unsigned long long a, unsigned long long b) {
@@ -1846,7 +1851,7 @@ exec::DrainState MoeStage::poll_side() const {
   const cudaError_t result = cudaStreamQuery(impl_->side);
   if (result == cudaErrorNotReady) return exec::DrainState::Pending;
   VX_CK(result);
-  for (cudaStream_t st : {impl_->refill, impl_->pull_st, impl_->pred_st, impl_->def_st}) {
+  for (cudaStream_t st : {impl_->refill, impl_->pull_st, impl_->pred_st, impl_->def_st, impl_->ws_bg_stream}) {
     if (!st) continue;
     const cudaError_t q = cudaStreamQuery(st);
     if (q == cudaErrorNotReady) return exec::DrainState::Pending;

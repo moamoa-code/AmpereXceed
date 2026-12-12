@@ -497,7 +497,7 @@ void MovingMarket::abort_window(bool victims_untouched) {
   end_window(last_epoch_, {}, all_popped, nullptr);
 }
 
-bool MovingMarket::finish_refill(const RefillTicket& t, bool ok) {
+bool MovingMarket::finish_refill(const RefillTicket& t, bool ok, bool count_promo) {
   if (t.owner != this || window_open_ || t.layer < 0 || t.layer >= NL_ || t.expert < 0 || t.expert >= E_ ||
       t.cls < 0 || static_cast<size_t>(t.cls) >= slots_.size() || t.cls != cls_of_layer_[static_cast<size_t>(t.layer)] ||
       t.slot < 0 || static_cast<size_t>(t.slot) >= slots_[static_cast<size_t>(t.cls)].size()) return false;
@@ -507,7 +507,7 @@ bool MovingMarket::finish_refill(const RefillTicket& t, bool ok) {
       slot_of_[i] != t.slot || gen_[i] != t.generation || st_[i] != State::Moving || leases_[i]) return false;
   r.refill = false;
   ready({mem::ItemKind::Expert, t.layer, t.expert}, ok);
-  if (ok) ++st_count_.promotions;
+  if (ok && count_promo) ++st_count_.promotions;
   return true;
 }
 
@@ -652,6 +652,52 @@ std::vector<Landing> MovingMarket::place_lent(const std::vector<std::pair<int, i
     pending_.push_back({static_cast<uint32_t>(it), 0, slot_addr(c, s)});
     out.push_back({l, e, static_cast<int>(c), static_cast<int>(s), true});
   }
+  st_count_.rent_per_byte = rent();
+  return out;
+}
+
+std::vector<RefillTicket> MovingMarket::place_lent_async(const std::vector<std::pair<int, int>>& items,
+                                                         size_t& cursor, uint64_t max_bytes, uint32_t epoch) {
+  std::vector<RefillTicket> out;
+  if (!lent_open_ || window_open_ || !max_bytes || cursor >= items.size()) return out;
+  std::vector<size_t> next(cls_.size());
+  for (size_t c = 0; c < cls_.size(); ++c) next[c] = static_cast<size_t>(cls_[c].n_slots);
+  uint64_t bytes = 0;
+  size_t resume = items.size();
+  bool saw_size_skip = false;
+  for (size_t idx_i = cursor; idx_i < items.size(); ++idx_i) {
+    const auto& [l, e] = items[idx_i];
+    if (l < 0 || l >= NL_ || e < 0 || e >= E_) continue;
+    const size_t it = idx(l, e);
+    if (slot_of_[it] >= 0 || pin_[it]) continue;
+    const size_t c = static_cast<size_t>(cls_of_layer_[static_cast<size_t>(l)]);
+    auto& sl = slots_[c];
+    while (next[c] < sl.size() && (sl[next[c]].owner >= 0 || sl[next[c]].victim || sl[next[c]].refill || sl[next[c]].pf))
+      ++next[c];
+    if (next[c] >= sl.size()) continue;
+    const uint64_t b = blob_[static_cast<size_t>(l)];
+    if (bytes + b > max_bytes) {
+      if (!saw_size_skip) {
+        resume = idx_i;
+        saw_size_skip = true;
+      }
+      continue;
+    }
+    const size_t s = next[c]++;
+    SlotRec& r = sl[s];
+    r.owner = static_cast<int>(it);
+    r.gen++;
+    r.refill = true;
+    r.refill_epoch = epoch;
+    slot_of_[it] = static_cast<int>(s);
+    st_[it] = State::Moving;
+    gen_[it] = r.gen;
+    pin_[it] = 0;
+    used_ += b;
+    bytes += b;
+    out.push_back({this, l, e, static_cast<int>(c), static_cast<int>(s), r.gen, epoch});
+  }
+  cursor = saw_size_skip ? resume : items.size();
   st_count_.rent_per_byte = rent();
   return out;
 }
